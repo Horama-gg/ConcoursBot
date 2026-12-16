@@ -3,11 +3,25 @@
   {
     "name": "GiveOwl - Concours France",
     "url": "https://giveowl.com/c/fr/feed.xml",
-    "country": "France"
+    "country": "France",
+    "type": "rss"
   },
   {
-    "name": "GiveawayBase - Concours internationaux",
-    "url": "https://giveawaybase.com/feed/",
-    "country": "International"
+    "name": "Le Démon du Jeu - High-Tech",
+    "url": "https://www.ledemondujeu.com/concours-gagner-high-tech-1.html",
+    "country": "France",
+    "type": "html"
+  },
+  {
+    "name": "Le Démon du Jeu - Argent et cartes cadeaux",
+    "url": "https://www.ledemondujeu.com/concours-gagner-argent-1.html",
+    "country": "France",
+    "type": "html"
+  },
+  {
+    "name": "Jeux Concours Gratuits - Nouveautés",
+    "url": "https://jeuxconcoursgratuits.fr/concours/du-jour",
+    "country": "France",
+    "type": "html"
   }
 ]
