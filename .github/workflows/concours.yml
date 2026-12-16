@@ -1,0 +1,40 @@
+
+name: ConcoursBot automatique
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  recherche:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Recuperer le code
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installer les dependances
+        run: |
+          python -m pip install feedparser
+
+      - name: Lancer la recherche
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: python main.py
+
+      - name: Sauvegarder la base de donnees
+        run: |
+          git config user.name "ConcoursBot"
+          git config user.email "bot@example.com"
+          git add concours.db
+          git commit -m "Mise a jour des concours" || echo "Aucune modification"
+          git push
