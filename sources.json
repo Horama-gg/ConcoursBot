@@ -4,5 +4,10 @@
     "name": "GiveOwl - Concours France",
     "url": "https://giveowl.com/c/fr/feed.xml",
     "country": "France"
+  },
+  {
+    "name": "GiveawayBase - Concours internationaux",
+    "url": "https://giveawaybase.com/feed/",
+    "country": "International"
   }
 ]
