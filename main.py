@@ -1,16 +1,17 @@
 
 import os
+import re
 import json
+import html
 import sqlite3
 import hashlib
 import urllib.request
-import urllib.error
 import xml.etree.ElementTree as ET
 
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK")
 DB_FILE = "concours.db"
+MAX_RESULTS = 15
 MAX_FEED_SIZE = 5 * 1024 * 1024
-ATOM = "{http://www.w3.org/2005/Atom}"
 
 
 def init_db():
@@ -25,96 +26,97 @@ def init_db():
         """)
 
 
-def load_sources():
-    with open("sources.json", encoding="utf-8") as file:
-        sources = json.load(file)
-
-    if not isinstance(sources, list):
-        raise ValueError("sources.json doit contenir une liste.")
-
-    for source in sources:
-        if not isinstance(source, dict):
-            raise ValueError("Chaque source doit être un objet JSON.")
-
-        url = source.get("url", "")
-        if not isinstance(url, str) or not url.startswith("https://"):
-            raise ValueError("Chaque source doit avoir une URL HTTPS.")
-
-    return sources
+def clean_text(value):
+    value = html.unescape(value or "")
+    value = re.sub(r"<[^>]+>", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
 
 
-def send_discord(title, link, country):
-    message = (
-        f"🎁 **{title[:200]}**\n"
-        f"🌍 Pays : {country[:100]}\n"
-        f"🔎 Statut : gratuité à vérifier dans le règlement\n"
-        f"🔗 {link}"
+def get_field(entry, field):
+    for element in entry.iter():
+        if element.tag.split("}")[-1] == field:
+            return element
+    return None
+
+
+def get_entry_data(entry):
+    title_element = get_field(entry, "title")
+    description_element = (
+        get_field(entry, "description")
+        or get_field(entry, "summary")
+        or get_field(entry, "encoded")
+        or get_field(entry, "content")
     )
 
-    data = json.dumps({"content": message}).encode("utf-8")
+    title = clean_text(
+        title_element.text if title_element is not None else ""
+    ) or "Concours sans titre"
 
-    request = urllib.request.Request(
-        WEBHOOK,
-        data=data,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "ConcoursBot/2.0"
-        },
-        method="POST"
+    description = clean_text(
+        description_element.text
+        if description_element is not None else ""
     )
 
-    with urllib.request.urlopen(request, timeout=20) as response:
-        response.read()
+    link_element = get_field(entry, "link")
+    link = ""
 
+    if link_element is not None:
+        link = (link_element.text or "").strip()
 
-def get_feed_entries(url):
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": "ConcoursBot/2.0"}
-    )
-
-    with urllib.request.urlopen(request, timeout=20) as response:
-        xml_data = response.read(MAX_FEED_SIZE + 1)
-
-    if len(xml_data) > MAX_FEED_SIZE:
-        raise ValueError("Flux trop volumineux.")
-
-    root = ET.fromstring(xml_data)
-
-    # RSS
-    entries = root.findall(".//item")
-
-    # Atom
-    if not entries:
-        entries = root.findall(f".//{ATOM}entry")
-
-    return entries
-
-
-def extract_entry(entry):
-    title = (
-        entry.findtext("title")
-        or entry.findtext(f"{ATOM}title")
-        or "Concours sans titre"
-    )
-
-    link = entry.findtext("link", default="").strip()
-
-    if not link:
-        link_element = entry.find(f"{ATOM}link")
-        if link_element is not None:
+        if not link:
             link = link_element.get("href", "").strip()
 
     if not link.startswith("https://"):
-        return None, None
+        return None
 
-    return title.strip(), link
+    return title, description, link
 
 
-def is_likely_paid(title, link):
-    text = (title + " " + link).lower()
+def euro_value(text):
+    patterns = [
+        r"€\s*([\d\s.,]+)",
+        r"([\d\s.,]+)\s*(?:€|EUR)\b?"
+    ]
 
-    forbidden_words = [
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+
+        if not match:
+            continue
+
+        number = match.group(1).strip().replace(" ", "")
+
+        if "," in number and "." in number:
+            if number.rfind(",") > number.rfind("."):
+                number = number.replace(".", "").replace(",", ".")
+            else:
+                number = number.replace(",", "")
+
+        elif "," in number:
+            parts = number.split(",")
+            number = (
+                number.replace(",", ".")
+                if len(parts[-1]) <= 2
+                else number.replace(",", "")
+            )
+
+        elif "." in number:
+            parts = number.split(".")
+            if len(parts[-1]) == 3:
+                number = number.replace(".", "")
+
+        try:
+            value = float(number)
+            if value > 0:
+                return round(value, 2)
+        except ValueError:
+            pass
+
+    return None
+
+
+def is_likely_paid(text):
+    words = [
         "paid entry",
         "purchase required",
         "achat obligatoire",
@@ -123,36 +125,99 @@ def is_likely_paid(title, link):
         "subscription required"
     ]
 
-    return any(word in text for word in forbidden_words)
+    text = text.lower()
+    return any(word in text for word in words)
+
+
+def send_discord(rank, total, item):
+    if item["value"] is None:
+        prize = "Valeur du lot non précisée"
+    else:
+        prize = (
+            f"Valeur annoncée : "
+            f"{item['value']:,.2f} €".replace(",", " ").replace(".", ",")
+        )
+
+    message = (
+        f"🏆 **Classement des nouveaux concours : "
+        f"{rank}/{total}**\n"
+        f"🎁 **{item['title'][:180]}**\n"
+        f"💰 {prize}\n"
+        f"🌍 Pays : {item['country']}\n"
+        f"🔎 Gratuité et conditions à vérifier dans le règlement\n"
+        f"🔗 {item['link']}"
+    )
+
+    data = json.dumps({
+        "content": message,
+        "allowed_mentions": {"parse": []}
+    }).encode("utf-8")
+
+    request = urllib.request.Request(
+        WEBHOOK,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+
+    with urllib.request.urlopen(request, timeout=20) as response:
+        response.read()
 
 
 def scan_sources():
-    sources = load_sources()
+    with open("sources.json", encoding="utf-8") as file:
+        sources = json.load(file)
 
-    if not sources:
-        print("Aucune source RSS configurée.")
-        return
+    if not isinstance(sources, list):
+        raise ValueError("sources.json doit contenir une liste.")
+
+    candidates = []
+    seen = set()
 
     for source in sources:
-        name = source.get("name", "Source inconnue")
-        country = source.get("country", "International")
-
         try:
-            entries = get_feed_entries(source["url"])
+            url = source.get("url", "")
 
-            for entry in entries[:15]:
-                title, link = extract_entry(entry)
+            if not url.startswith("https://"):
+                print("Source ignorée : URL HTTPS invalide.")
+                continue
 
-                if not title or not link:
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "ConcoursBot/3.0"}
+            )
+
+            with urllib.request.urlopen(request, timeout=20) as response:
+                xml_data = response.read(MAX_FEED_SIZE + 1)
+
+            if len(xml_data) > MAX_FEED_SIZE:
+                raise ValueError("Flux trop volumineux.")
+
+            root = ET.fromstring(xml_data)
+
+            entries = [
+                element for element in root.iter()
+                if element.tag.split("}")[-1] in ("item", "entry")
+            ]
+
+            for entry in entries[:30]:
+                data = get_entry_data(entry)
+
+                if not data:
                     continue
 
-                if is_likely_paid(title, link):
-                    print(f"Concours ignoré : {title}")
+                title, description, link = data
+                combined = title + " " + description
+
+                if is_likely_paid(combined):
                     continue
 
                 identifier = hashlib.sha256(
                     link.encode("utf-8")
                 ).hexdigest()
+
+                if identifier in seen:
+                    continue
 
                 with sqlite3.connect(DB_FILE) as db:
                     exists = db.execute(
@@ -160,27 +225,65 @@ def scan_sources():
                         (identifier,)
                     ).fetchone()
 
-                    if exists:
-                        continue
+                if exists:
+                    continue
 
-                    send_discord(title, link, country)
+                seen.add(identifier)
 
-                    db.execute(
-                        "INSERT INTO concours VALUES (?, ?, ?, ?)",
-                        (identifier, title, link, country)
-                    )
-
-                print(f"Nouveau concours signalé : {title}")
+                candidates.append({
+                    "id": identifier,
+                    "title": title,
+                    "link": link,
+                    "country": source.get("country", "International"),
+                    "value": euro_value(combined)
+                })
 
         except Exception as error:
-            print(f"Erreur avec {name} : {error}")
+            print(
+                f"Erreur avec {source.get('name', 'source')}: {error}"
+            )
+
+    # Valeurs connues d'abord, de la plus élevée à la plus faible.
+    # Les valeurs inconnues arrivent à la fin.
+    candidates.sort(
+        key=lambda item: (
+            item["value"] is not None,
+            item["value"] or 0
+        ),
+        reverse=True
+    )
+
+    selected = candidates[:MAX_RESULTS]
+    total = len(selected)
+
+    print(f"{len(candidates)} nouveaux concours trouvés.")
+
+    for index, item in enumerate(selected, start=1):
+        try:
+            send_discord(index, total, item)
+
+            with sqlite3.connect(DB_FILE) as db:
+                db.execute(
+                    "INSERT INTO concours VALUES (?, ?, ?, ?)",
+                    (
+                        item["id"],
+                        item["title"],
+                        item["link"],
+                        item["country"]
+                    )
+                )
+
+            print(f"Annonce envoyée : {item['title']}")
+
+        except Exception as error:
+            print(f"Erreur d'envoi : {error}")
+
+    print("Classement terminé.")
 
 
 if __name__ == "__main__":
     if not WEBHOOK:
-        raise RuntimeError(
-            "La variable DISCORD_WEBHOOK est absente."
-        )
+        raise RuntimeError("DISCORD_WEBHOOK est absent.")
 
     init_db()
     scan_sources()
