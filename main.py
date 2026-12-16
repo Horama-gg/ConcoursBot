@@ -14,6 +14,10 @@ MAX_RESULTS = 15
 MAX_FEED_SIZE = 5 * 1024 * 1024
 
 
+# -----------------------------
+# BASE DE DONNEES
+# -----------------------------
+
 def init_db():
     with sqlite3.connect(DB_FILE) as db:
         db.execute("""
@@ -25,6 +29,10 @@ def init_db():
             )
         """)
 
+
+# -----------------------------
+# NETTOYAGE DU TEXTE
+# -----------------------------
 
 def clean_text(value):
     value = html.unescape(value or "")
@@ -41,19 +49,23 @@ def get_field(entry, field):
 
 def get_entry_data(entry):
     title_element = get_field(entry, "title")
-    description_element = (
-        get_field(entry, "description")
-        or get_field(entry, "summary")
-        or get_field(entry, "encoded")
-        or get_field(entry, "content")
-    )
+
+    description_element = None
+
+    for field in ("description", "summary", "encoded", "content"):
+        candidate = get_field(entry, field)
+
+        if candidate is not None:
+            description_element = candidate
+            break
 
     title = clean_text(
-        title_element.text if title_element is not None else ""
+        "".join(title_element.itertext())
+        if title_element is not None else ""
     ) or "Concours sans titre"
 
     description = clean_text(
-        description_element.text
+        "".join(description_element.itertext())
         if description_element is not None else ""
     )
 
@@ -72,10 +84,14 @@ def get_entry_data(entry):
     return title, description, link
 
 
+# -----------------------------
+# DETECTION DE LA VALEUR
+# -----------------------------
+
 def euro_value(text):
     patterns = [
         r"€\s*([\d\s.,]+)",
-        r"([\d\s.,]+)\s*(?:€|EUR)\b?"
+        r"([\d\s.,]+)\s*(?:€|EUR)"
     ]
 
     for pattern in patterns:
@@ -94,6 +110,7 @@ def euro_value(text):
 
         elif "," in number:
             parts = number.split(",")
+
             number = (
                 number.replace(",", ".")
                 if len(parts[-1]) <= 2
@@ -102,18 +119,25 @@ def euro_value(text):
 
         elif "." in number:
             parts = number.split(".")
+
             if len(parts[-1]) == 3:
                 number = number.replace(".", "")
 
         try:
             value = float(number)
+
             if value > 0:
                 return round(value, 2)
+
         except ValueError:
-            pass
+            continue
 
     return None
 
+
+# -----------------------------
+# FILTRE PRUDENT
+# -----------------------------
 
 def is_likely_paid(text):
     words = [
@@ -126,17 +150,25 @@ def is_likely_paid(text):
     ]
 
     text = text.lower()
+
     return any(word in text for word in words)
 
+
+# -----------------------------
+# ENVOI DISCORD
+# -----------------------------
 
 def send_discord(rank, total, item):
     if item["value"] is None:
         prize = "Valeur du lot non précisée"
     else:
-        prize = (
-            f"Valeur annoncée : "
-            f"{item['value']:,.2f} €".replace(",", " ").replace(".", ",")
+        formatted_value = (
+            f"{item['value']:,.2f}"
+            .replace(",", " ")
+            .replace(".", ",")
         )
+
+        prize = f"Valeur annoncée : {formatted_value} €"
 
     message = (
         f"🏆 **Classement des nouveaux concours : "
@@ -156,7 +188,10 @@ def send_discord(rank, total, item):
     request = urllib.request.Request(
         WEBHOOK,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "ConcoursBot/3.0"
+        },
         method="POST"
     )
 
@@ -164,23 +199,35 @@ def send_discord(rank, total, item):
         response.read()
 
 
+# -----------------------------
+# LECTURE DES SOURCES
+# -----------------------------
+
 def scan_sources():
+
     with open("sources.json", encoding="utf-8") as file:
         sources = json.load(file)
 
     if not isinstance(sources, list):
         raise ValueError("sources.json doit contenir une liste.")
 
+    if not sources:
+        print("Aucune source RSS configurée.")
+        return
+
     candidates = []
     seen = set()
 
     for source in sources:
+
         try:
             url = source.get("url", "")
 
             if not url.startswith("https://"):
                 print("Source ignorée : URL HTTPS invalide.")
                 continue
+
+            print(f"Lecture de la source : {source.get('name', 'Inconnue')}")
 
             request = urllib.request.Request(
                 url,
@@ -200,7 +247,10 @@ def scan_sources():
                 if element.tag.split("}")[-1] in ("item", "entry")
             ]
 
+            print(f"{len(entries)} éléments trouvés dans cette source.")
+
             for entry in entries[:30]:
+
                 data = get_entry_data(entry)
 
                 if not data:
@@ -239,12 +289,12 @@ def scan_sources():
                 })
 
         except Exception as error:
+
             print(
                 f"Erreur avec {source.get('name', 'source')}: {error}"
             )
 
-    # Valeurs connues d'abord, de la plus élevée à la plus faible.
-    # Les valeurs inconnues arrivent à la fin.
+    # Classement : valeurs connues en premier.
     candidates.sort(
         key=lambda item: (
             item["value"] is not None,
@@ -258,7 +308,13 @@ def scan_sources():
 
     print(f"{len(candidates)} nouveaux concours trouvés.")
 
+    if not selected:
+        print("Aucun nouveau concours à publier.")
+        return
+
+    # Publication
     for index, item in enumerate(selected, start=1):
+
         try:
             send_discord(index, total, item)
 
@@ -276,15 +332,21 @@ def scan_sources():
             print(f"Annonce envoyée : {item['title']}")
 
         except Exception as error:
-            print(f"Erreur d'envoi : {error}")
+            print(f"Erreur d'envoi Discord : {error}")
 
-    print("Classement terminé.")
 
+# -----------------------------
+# DEMARRAGE
+# -----------------------------
 
 if __name__ == "__main__":
+
     if not WEBHOOK:
-        raise RuntimeError("DISCORD_WEBHOOK est absent.")
+        raise RuntimeError(
+            "DISCORD_WEBHOOK est absent des secrets GitHub."
+        )
 
     init_db()
     scan_sources()
+
     print("Recherche terminée.")
